@@ -64,6 +64,151 @@ function Try-ResizeTerminalWindow {
 
 Try-ResizeTerminalWindow -Columns 120 -Rows 40
 
+# ========== 离线资源/下载缓存（新增） ==========
+# 目标：把可能的联网下载统一改成“本地优先 + 缓存 + 可禁用联网”，方便离线运行。
+# 用法：
+#   - 设置环境变量 CURSOR_OFFLINE=1 彻底禁止联网下载
+#   - 或指定 CURSOR_OFFLINE_DIR 指向一个离线资源目录（里面放 cursor_hook.js）
+$global:CursorOfflineMode = $false
+try {
+    if ($env:CURSOR_OFFLINE -and ($env:CURSOR_OFFLINE -match '^(1|true|yes|y)$')) {
+        $global:CursorOfflineMode = $true
+    }
+} catch { }
+
+function Get-OfflineAssetsDir {
+    # 优先：用户显式指定
+    if ($env:CURSOR_OFFLINE_DIR -and -not [string]::IsNullOrWhiteSpace($env:CURSOR_OFFLINE_DIR)) {
+        return $env:CURSOR_OFFLINE_DIR.Trim().Trim('"')
+    }
+
+    # 其次：脚本相对目录（仓库里放一个离线资源目录也支持）
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $candidates += (Join-Path $PSScriptRoot "..\offline")
+        $candidates += (Join-Path $PSScriptRoot "..\hook")
+    } elseif ($MyInvocation.MyCommand.Path) {
+        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+        if ($scriptDir) {
+            $candidates += (Join-Path $scriptDir "..\offline")
+            $candidates += (Join-Path $scriptDir "..\hook")
+        }
+    }
+    $cwdPath = $null
+    try { $cwdPath = (Get-Location).Path } catch { $cwdPath = $null }
+    if ($cwdPath) {
+        $candidates += (Join-Path $cwdPath "scripts\offline")
+        $candidates += (Join-Path $cwdPath "scripts\hook")
+    }
+
+    $hit = $candidates | Where-Object { $_ -and (Test-Path $_ -PathType Container) } | Select-Object -First 1
+    return $hit
+}
+
+function Get-DownloadCacheDir {
+    # 默认放用户目录，避免脚本在临时目录执行时无法写入相对路径
+    $base = $null
+    try { $base = [Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile) } catch { $base = $env:USERPROFILE }
+    if (-not $base) { $base = $env:TEMP }
+    return (Join-Path $base ".cursor_offline_cache")
+}
+
+function Ensure-Directory {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if (-not (Test-Path $Path -PathType Container)) {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+}
+
+function Copy-IfExists {
+    param(
+        [Parameter(Mandatory=$true)][string]$Source,
+        [Parameter(Mandatory=$true)][string]$Destination
+    )
+    if ($Source -and (Test-Path $Source -PathType Leaf)) {
+        try {
+            Copy-Item -Path $Source -Destination $Destination -Force
+            return $true
+        } catch { return $false }
+    }
+    return $false
+}
+
+function Get-OrFetch-HookFile {
+    param(
+        [Parameter(Mandatory=$true)][string]$TargetPath,
+        [string[]]$DownloadUrls
+    )
+
+    # 1) 直接已有目标文件（用户可能提前放好了）
+    if (Test-Path $TargetPath -PathType Leaf) { return $true }
+
+    # 2) 离线资源目录（scripts/offline 或 scripts/hook 或用户指定目录）
+    $offlineDir = Get-OfflineAssetsDir
+    if ($offlineDir) {
+        $offlineCandidate = Join-Path $offlineDir "cursor_hook.js"
+        if (Copy-IfExists -Source $offlineCandidate -Destination $TargetPath) {
+            Write-Host "$GREEN✅ [Hook]$NC 已从离线资源目录复制: $offlineCandidate"
+            return $true
+        }
+    }
+
+    # 3) 用户缓存目录
+    $cacheDir = Get-DownloadCacheDir
+    try { Ensure-Directory -Path $cacheDir } catch { }
+    $cacheFile = Join-Path $cacheDir "cursor_hook.js"
+    if (Copy-IfExists -Source $cacheFile -Destination $TargetPath) {
+        Write-Host "$GREEN✅ [Hook]$NC 已从本地缓存复制: $cacheFile"
+        return $true
+    }
+
+    # 4) 离线模式：到这里仍没有就直接失败，不再联网
+    if ($global:CursorOfflineMode) {
+        Write-Host "$RED❌ [Hook]$NC 离线模式已开启（CURSOR_OFFLINE=1），但未找到本地 cursor_hook.js"
+        Write-Host "$YELLOW💡 [Hook]$NC 解决办法：把 cursor_hook.js 放到以下任意位置："
+        if ($offlineDir) {
+            Write-Host "   • $offlineDir\cursor_hook.js"
+        } else {
+            Write-Host "   • <仓库>\scripts\offline\cursor_hook.js 或 <仓库>\scripts\hook\cursor_hook.js"
+        }
+        Write-Host "   • $cacheFile"
+        return $false
+    }
+
+    # 5) 允许联网：下载到 TargetPath，同时写入缓存，方便下次离线
+    if (-not $DownloadUrls -or $DownloadUrls.Count -eq 0) {
+        Write-Host "$YELLOW⚠️  [Hook]$NC 下载节点列表为空，且本地未找到 Hook"
+        return $false
+    }
+
+    Write-Host "$BLUEℹ️  [Hook]$NC 本地未找到 Hook，开始在线下载（下载完成后会写入缓存以便离线使用）..."
+    $originalProgressPreference = $ProgressPreference
+    $ProgressPreference = 'Continue'
+    try {
+        $totalUrls = $DownloadUrls.Count
+        for ($i = 0; $i -lt $totalUrls; $i++) {
+            $url = $DownloadUrls[$i]
+            $attempt = $i + 1
+            Write-Host "$BLUE⏳ [Hook]$NC ($attempt/$totalUrls) 当前下载节点: $url"
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $TargetPath -UseBasicParsing -ErrorAction Stop
+                # 写入缓存
+                try { Copy-Item -Path $TargetPath -Destination $cacheFile -Force } catch { }
+                Write-Host "$GREEN✅ [Hook]$NC Hook 已在线下载并缓存: $TargetPath"
+                return $true
+            } catch {
+                Write-Host "$YELLOW⚠️  [Hook]$NC Hook 下载失败: $url"
+                if (Test-Path $TargetPath) { Remove-Item -Path $TargetPath -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    } finally {
+        $ProgressPreference = $originalProgressPreference
+    }
+
+    Write-Host "$YELLOW⚠️  [Hook]$NC Hook 全部下载失败"
+    return $false
+}
+
 # 路径解析：优先使用 .NET 获取系统目录，避免环境变量缺失导致路径异常
 function Get-FolderPathSafe {
     param(
@@ -467,24 +612,8 @@ function Modify-CursorJSFiles {
     $idsConfig | ConvertTo-Json | Set-Content -Path $idsConfigPath -Encoding UTF8
     Write-Host "$GREEN💾 [保存]$NC 新的 ID 配置已保存到: $idsConfigPath"
 
-    # 部署外置 Hook 文件（供 Loader Stub 加载，支持多域名备用下载）
+    # 部署外置 Hook 文件（供 Loader Stub 加载；本地优先，必要时才联网下载；支持缓存/离线模式）
     $hookTargetPath = "$env:USERPROFILE\.cursor_hook.js"
-    # 兼容：通过 `irm ... | iex` 执行时 $PSScriptRoot 可能为空，Join-Path 会直接报错
-    $hookSourceCandidates = @()
-    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-        $hookSourceCandidates += (Join-Path $PSScriptRoot "..\hook\cursor_hook.js")
-    } elseif ($MyInvocation.MyCommand.Path) {
-        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-        if (-not [string]::IsNullOrWhiteSpace($scriptDir)) {
-            $hookSourceCandidates += (Join-Path $scriptDir "..\hook\cursor_hook.js")
-        }
-    }
-    $cwdPath = $null
-    try { $cwdPath = (Get-Location).Path } catch { $cwdPath = $null }
-    if (-not [string]::IsNullOrWhiteSpace($cwdPath)) {
-        $hookSourceCandidates += (Join-Path $cwdPath "scripts\hook\cursor_hook.js")
-    }
-    $hookSourcePath = $hookSourceCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     $hookDownloadUrls = @(
         "https://wget.la/https://raw.githubusercontent.com/yuaotian/go-cursor-help/refs/heads/master/scripts/hook/cursor_hook.js",
         "https://down.npee.cn/?https://raw.githubusercontent.com/yuaotian/go-cursor-help/refs/heads/master/scripts/hook/cursor_hook.js",
@@ -497,45 +626,9 @@ function Modify-CursorJSFiles {
         $hookDownloadUrls = $env:CURSOR_HOOK_DOWNLOAD_URLS -split '\s*,\s*' | Where-Object { $_ }
         Write-Host "$BLUEℹ️  [Hook]$NC 检测到自定义下载节点列表，将优先使用"
     }
-    if ($hookSourcePath) {
-        try {
-            Copy-Item -Path $hookSourcePath -Destination $hookTargetPath -Force
-            Write-Host "$GREEN✅ [Hook]$NC 外置 Hook 已部署: $hookTargetPath"
-        } catch {
-            Write-Host "$YELLOW⚠️  [Hook]$NC 本地 Hook 复制失败，尝试在线下载..."
-        }
-    }
-    if (-not (Test-Path $hookTargetPath)) {
-        Write-Host "$BLUEℹ️  [Hook]$NC 正在下载外置 Hook，用于设备标识拦截..."
-        $originalProgressPreference = $ProgressPreference
-        $ProgressPreference = 'Continue'
-        try {
-            if ($hookDownloadUrls.Count -eq 0) {
-                Write-Host "$YELLOW⚠️  [Hook]$NC 下载节点列表为空，跳过在线下载"
-            } else {
-                $totalUrls = $hookDownloadUrls.Count
-                for ($i = 0; $i -lt $totalUrls; $i++) {
-                    $url = $hookDownloadUrls[$i]
-                    $attempt = $i + 1
-                    Write-Host "$BLUE⏳ [Hook]$NC ($attempt/$totalUrls) 当前下载节点: $url"
-                    try {
-                        Invoke-WebRequest -Uri $url -OutFile $hookTargetPath -UseBasicParsing -ErrorAction Stop
-                        Write-Host "$GREEN✅ [Hook]$NC 外置 Hook 已在线下载: $hookTargetPath"
-                        break
-                    } catch {
-                        Write-Host "$YELLOW⚠️  [Hook]$NC 外置 Hook 下载失败: $url"
-                        if (Test-Path $hookTargetPath) {
-                            Remove-Item -Path $hookTargetPath -Force
-                        }
-                    }
-                }
-            }
-        } finally {
-            $ProgressPreference = $originalProgressPreference
-        }
-        if (-not (Test-Path $hookTargetPath)) {
-            Write-Host "$YELLOW⚠️  [Hook]$NC 外置 Hook 全部下载失败"
-        }
+    $hookOk = Get-OrFetch-HookFile -TargetPath $hookTargetPath -DownloadUrls $hookDownloadUrls
+    if (-not $hookOk) {
+        Write-Host "$YELLOW⚠️  [Hook]$NC 未能准备外置 Hook：后续仍会注入 Loader，但 Hook 可能不会生效"
     }
 
     # 目标JS文件列表（Windows路径，按优先级排序）
