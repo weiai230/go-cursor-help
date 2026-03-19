@@ -1,3 +1,7 @@
+# 1. 以管理员权限运行 PowerShell
+# 2. 执行: .\inject_hook_win.ps1
+# Invoke-Command -ScriptBlock ([ScriptBlock]::Create([IO.File]::ReadAllText("E:\ai-agent\go-cursor-help\scripts\run\cursor_win_id_modifier.ps1", [Text.Encoding]::UTF8)))
+#
 # 设置输出编码为 UTF-8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8

@@ -254,7 +254,7 @@ function Main {
     Write-Log "现在可以启动 Cursor 了"
     Write-Log "ID 配置文件位置: $env:USERPROFILE\.cursor_ids.json"
     Write-Host ""
-    Write-Host "$YELLOW提示:$NC"
+    Write-Host "${YELLOW}提示:${NC}"
     Write-Host "  - 如需回滚，请运行: .\inject_hook_win.ps1 -Rollback"
     Write-Host "  - 如需强制重新注入，请运行: .\inject_hook_win.ps1 -Force"
     Write-Host "  - 如需启用调试日志，请运行: .\inject_hook_win.ps1 -Debug"
